@@ -74,6 +74,17 @@ namespace PrimeCameras
         public void Sound(bool on) { if (!on) Play.PLAY_StopSound(); else if (port >= 0) Play.PLAY_PlaySound(port); }
         public bool Snapshot(string path) { return port >= 0 && Play.PLAY_CatchPicEx(port, path, 1); }
 
+        // A imagem atual, sem passar pelo disco.
+        public System.Drawing.Bitmap Grab()
+        {
+            var s = Picture;
+            if (port < 0 || s.IsEmpty) return null;
+            var b = new byte[s.Width * s.Height * 4 + 4096];
+            uint n = 0;
+            if (!Play.PLAY_GetPicBMP(port, b, (uint)b.Length, ref n) || n < 100) return null;
+            using (var m = new MemoryStream(b, 0, (int)n)) using (var i = Image.FromStream(m)) return new Bitmap(i);
+        }
+
         // Zoom: mostra só um pedaço da imagem, em frações de 0 a 1.
         public void Region(RectangleF view)
         {
@@ -146,6 +157,11 @@ namespace PrimeCameras
         public volatile bool Loading;
         public bool Paused;
         public float Speed = 1;
+        public bool Light;           // prefere a imagem secundária, para o gravador dar conta de várias
+        public bool Held;            // esperando as outras câmeras do grupo
+        public DateTime Target { get { return target; } }
+        volatile bool settling;      // em pausa, mas ainda buscando o primeiro quadro para mostrar
+        DateTime settleUntil;
         readonly Net.DataCallback data;
         readonly Net.PosCallback pos;
         IntPtr handle;
@@ -184,11 +200,27 @@ namespace PrimeCameras
             {
                 if (Player.IsFile) return FileStart.AddSeconds(Player.FilePosition);
                 if (Loading) return target;
-                var c = Player.Clock;
-                // Logo depois de um salto o player ainda informa a hora antiga.
-                return c == null || c.Value < target.AddSeconds(-15) ? target : c.Value;
+                return Actual ?? target;
             }
         }
+        // A hora da imagem que está na tela, ou nada enquanto o vídeo abre.
+        public DateTime? Actual
+        {
+            get
+            {
+                if (Loading || Error != null) return null;
+                var c = Player.Clock;
+                if (c == null || Player.Picture.IsEmpty) return null;
+#if SIMULA
+                if (Session != null) c = Simulator.Clock(this, c.Value);
+#endif
+                // Logo depois de um salto o player ainda informa a hora antiga.
+                return c.Value < target.AddSeconds(-15) ? (DateTime?)null : c;
+            }
+        }
+#if SIMULA
+        public DateTime? SimStart;
+#endif
 
         public void Seek(DateTime t)
         {
@@ -196,6 +228,9 @@ namespace PrimeCameras
             target = t;
             Loading = true;
             Error = null;
+            Held = false;
+            settling = Paused;
+            settleUntil = DateTime.UtcNow.AddSeconds(20);
             int mine = Interlocked.Increment(ref request);
             Session.Post(() =>
             {
@@ -207,34 +242,55 @@ namespace PrimeCameras
                 if (!opened) { Error = "Não foi possível abrir o vídeo"; Loading = false; return; }
                 Player.Speed(Speed);
 #if SIMULA
+                Thread.Sleep(80 + Channel % 5 * 60);   // cada câmera demora um tanto para abrir
+                SimStart = null;
                 Simulator.Playback(Player, () => closing || mine != request);
                 Loading = false;
                 return;
 #else
-                int mode = 1;
-                Net.CLIENT_SetDeviceMode(Session.Login, Net.ModeRecordStream, ref mode);
-                for (int i = 0; i < 2 && handle == IntPtr.Zero; i++)
+                // 2 = imagem secundária, 1 = principal, 0 = a que houver
+                foreach (int stream in Light ? new[] { 2, 1, 0 } : new[] { 1, 0 })
                 {
+                    int mode = stream;
+                    Net.CLIENT_SetDeviceMode(Session.Login, Net.ModeRecordStream, ref mode);
                     var p = new PlaybackIn { Start = new NetTime(t), Stop = new NetTime(t.Date.AddSeconds(86399)), Pos = pos, Data = data, WaitTime = 8000 };
                     var o = new PlaybackOut();
                     handle = Net.CLIENT_PlayBackByTimeEx2(Session.Login, Channel, ref p, ref o);
-                    if (handle == IntPtr.Zero && i == 0) { mode = 0; Net.CLIENT_SetDeviceMode(Session.Login, Net.ModeRecordStream, ref mode); }
+                    if (handle != IntPtr.Zero) break;
                 }
                 if (handle == IntPtr.Zero)
                 {
                     Log.Write(Session.Device.Name, "gravação não abriu: 0x" + Net.CLIENT_GetLastError().ToString("X8"));
                     Error = "O gravador não abriu esta gravação";
                 }
-                if (Paused) Player.Pause(true);
                 Loading = false;
 #endif
             });
         }
         void StopNetwork() { if (handle != IntPtr.Zero) { Net.CLIENT_StopPlayBack(handle); handle = IntPtr.Zero; } }
 
+        // Para e libera o gravador, sem fechar o quadro.
+        public void Stop()
+        {
+            Interlocked.Increment(ref request);
+            Loading = settling = Held = false;
+            Session.Post(() => { StopNetwork(); if (opened) Player.Close(); opened = false; });
+        }
+        public void Hold(bool on) { if (on != Held && !Paused && !Loading) { Held = on; Player.Pause(on); } }
+        // Em pausa, um salto toca até o primeiro quadro pedido e para nele.
+        public void Settle()
+        {
+            if (!settling || Loading) return;
+            var a = Actual;
+            if (Error == null && (a == null || a.Value < target) && DateTime.UtcNow < settleUntil) return;
+            settling = false;
+            if (Paused) Player.Pause(true);
+        }
+
         public void SetPaused(bool on)
         {
             Paused = on;
+            settling = Held = false;
             if (on) Player.Pause(true); else Player.Resume(Speed);
         }
         public void SetSpeed(float s) { Speed = s; Player.Speed(s); }
@@ -284,6 +340,16 @@ namespace PrimeCameras
                 for (int i = 0; i < 30 && !j.Cancelled; i++) { int n = f.Read(b, 0, b.Length); o.Write(b, 0, n); j.Percent = i * 100 / 30; Thread.Sleep(50); }
         }
         public static void Playback(Player p, Func<bool> stop) { Feed(p, stop, false); }
+        // O arquivo de teste é sempre o mesmo: a hora dele vira a hora pedida. A câmera 4 pula o buraco das 10:00:20.
+        public static DateTime Clock(Playback p, DateTime c)
+        {
+            if (p.SimStart == null) p.SimStart = c;
+            var t = p.Target.AddSeconds((c - p.SimStart.Value).TotalSeconds);
+            var hole = t.Date.AddHours(10).AddSeconds(20);
+            // As outras param no fim do trecho, como um gravador sem mais imagens.
+            if (p.Channel != 3) foreach (var h in new[] { 11.8, 18 }) { var end = t.Date.AddHours(h); if (p.Target < end && t > end) return end; }
+            return p.Channel == 3 && p.Target < hole && t >= hole ? t.AddSeconds(30) : t;
+        }
     }
 #endif
 }

@@ -22,6 +22,7 @@ namespace PrimeCameras
         public bool Compat { get; set; }
         public string User { get; set; }
         public string Secret { get; set; }
+        public string Refused { get; set; }   // a senha (cifrada) que o gravador já recusou: não é tentada de novo sozinha
         public List<string> Channels { get; set; }
         public Device() { Id = Guid.NewGuid().ToString("N").Substring(0, 8); Name = Host = Serial = Secret = ""; User = "admin"; Port = 37777; Channels = new List<string>(); }
 

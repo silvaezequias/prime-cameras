@@ -65,7 +65,7 @@ namespace PrimeCameras
         readonly Panel side = new Panel { BackColor = Theme.Bg };
         readonly CamList cams = new CamList();
         readonly LiveGrid grid = new LiveGrid();
-        readonly ReplayBox replay = new ReplayBox { Visible = false };
+        readonly ReplayGrid replay = new ReplayGrid { Visible = false };
         readonly Row liveRow = new Row(), dayRow = new Row { Visible = false }, playRow = new Row { Visible = false };
         readonly Timeline line = new Timeline { Visible = false };
         readonly Label toast = new Label { AutoSize = true, Visible = false, UseMnemonic = false };
@@ -78,13 +78,11 @@ namespace PrimeCameras
         bool replaying, full, soundOn;
         Player heard;
         string fileOpen;
-        Session replaySession;
-        int replayChannel;
-        DateTime day;
-        int query;
         readonly Downloads downloads = new Downloads();
         readonly DownloadPanel panel;
-        Btn convertBtn;
+        Btn convertBtn, manyBtn, findBtn;
+        readonly SearchPanel finds = new SearchPanel { Visible = false };
+        bool marking;
         Rectangle normal;
         Action toastClick;
         FormWindowState before;
@@ -116,15 +114,20 @@ namespace PrimeCameras
             toast.Padding = new Padding(Theme.S(16), Theme.S(10), Theme.S(16), Theme.S(10));
             toast.Click += (s, e) => { toast.Visible = false; if (toastClick != null) toastClick(); };
             toastClock.Tick += (s, e) => { toastClock.Stop(); toast.Visible = false; };
-            Controls.AddRange(new Control[] { toast, bar, side, grid, replay, liveRow, dayRow, line, playRow });
+            Controls.AddRange(new Control[] { toast, bar, side, grid, replay, finds, liveRow, dayRow, line, playRow });
             grid.Fill = replay.Fill = config.Fill;
             foreach (var d in config.Devices) AddSession(d);
             RestoreCells();
             Empty();
             grid.Changed += Refresh2;
-            replay.ViewChanged += Refresh2;
+            replay.Changed += Refresh2;
+            replay.Arranged += Lanes;
+            replay.FullScreen += ToggleFull;
+            finds.Closed += CloseFind;
+            finds.Go += s => GoSighting(s.Source, s.IsObject ? s.Best.AddSeconds(-6) : s.Best.AddSeconds(-3));
+            finds.Follow += FollowPerson;
             grid.Dropped = (t, cam) => { Session s; int ch; if (Parse(cam, out s, out ch)) { Put(t, s, ch); } };
-            Session.Changed += s => { cams.Rebuild(); foreach (var t in grid.Tiles) if (t.Session == s) { t.Invalidate(); } if (s.State == Link.Online) config.Save(); if (replaying && s == replaySession && s.State == Link.Online && replay.Video != null && replay.Video.Error != null) LoadDay(replay.Video.Position); };
+            Session.Changed += s => { cams.Rebuild(); foreach (var t in grid.Tiles) if (t.Session == s) { t.Invalidate(); } if (s.State == Link.Online || s.AuthProblem) config.Save(); if (replaying && s.State == Link.Online) replay.Recover(s); };
             Application.AddMessageFilter(this);
             clock.Tick += (s, e) => Tick();
             Refresh2();
@@ -132,7 +135,7 @@ namespace PrimeCameras
             {
                 Log.Write("app", "janela em " + (DateTime.Now - Process.GetCurrentProcess().StartTime).TotalMilliseconds.ToString("0") + " ms");
                 clock.Start();
-                foreach (var x in sessions) x.Connect();
+                foreach (var x in sessions) x.Start();
                 if (SimNext.Folder == "") Toast("SIM Next não encontrado. O app usa os componentes de vídeo dele: instale para ver as câmeras.", 0, null);
                 if (file != null) OpenFile(file);
             };
@@ -153,6 +156,7 @@ namespace PrimeCameras
             box.Right(win(Glyph.Min, "Minimizar", () => WindowState = FormWindowState.Minimized));
             bar.Right(box);
             bar.Right(new Btn("Abrir arquivo", Glyph.Open, "Assistir a uma gravação .dav salva no computador", PickFile) { OnBar = true });
+            findBtn = bar.Right(new Btn("Buscar", Glyph.Search, "Achar uma pessoa ou um objeto nas gravações (B)", Find) { OnBar = true });
         }
         void ToggleMax() { WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized; }
 
@@ -186,7 +190,8 @@ namespace PrimeCameras
             side.Paint += (s, e) => { using (var p = new Pen(Theme.Rule)) e.Graphics.DrawLine(p, side.Width - 1, 0, side.Width - 1, side.Height); };
             cams.Closed = config.Closed;
             cams.Toggled += s => config.Save();
-            cams.Cam += (s, ch) => { if (replaying) Replay(s, ch, fileOpen == null && replay.Video != null ? replay.Video.Position : DateTime.Now.AddMinutes(-2)); else PutSelected(s, ch); };
+            cams.Cam += (s, ch) => { if (replaying) PickCam(s, ch); else PutSelected(s, ch); };
+            cams.Join += JoinCam;
             cams.CamOpen += (s, ch) => { if (!replaying) { var t = grid.Tiles.FirstOrDefault(x => x.Session == s && x.Channel == ch); if (t != null && grid.Big == null) grid.Toggle(t); } };
             cams.All += ShowAll;
             cams.Fix += s => { if (s.AuthProblem) EditDevice(s); else s.Connect(); };
@@ -217,28 +222,22 @@ namespace PrimeCameras
 
         void BuildReplay()
         {
-            var prev = dayRow.Left(new Btn("", Glyph.Prev, "Dia anterior", () => ChangeDay(day.AddDays(-1))));
-            dayBtn = dayRow.Left(new Btn("", null, "Escolher o dia", null));
-            dayBtn.Click += (s, e) =>
-            {
-                var cal = new MonthCalendar { MaxSelectionCount = 1, MaxDate = DateTime.Today.AddDays(1) };
-                if (day > cal.MinDate && day <= cal.MaxDate) cal.SetDate(day);
-                cal.Size = cal.PreferredSize;
-                var pop = new Popup(cal);
-                cal.DateSelected += (x, a) => { pop.Close(); ChangeDay(a.Start); };
-                pop.Above(dayBtn);
-            };
-            var next = dayRow.Left(new Btn("", Glyph.Next, "Próximo dia", () => ChangeDay(day.AddDays(1))));
-            var recent = dayRow.Left(new Btn("Agora há pouco", null, "Ir para os últimos 2 minutos", () => { if (replaySession != null) Replay(replaySession, replayChannel, DateTime.Now.AddMinutes(-2)); }));
+            var prev = dayRow.Left(new Btn("", Glyph.Prev, "Dia anterior", () => ChangeDay(-1)));
+            dayBtn = dayRow.Left(new Btn("", null, "Escolher o dia e o horário", ChooseWhen));
+            var next = dayRow.Left(new Btn("", Glyph.Next, "Próximo dia", () => ChangeDay(1)));
+            Btn many = null;
+            many = dayRow.Left(new Btn("Várias câmeras", Glyph.Add, "Ver mais de uma câmera no mesmo horário", () => ChooseMany(many)));
+            var recent = dayRow.Left(new Btn("Agora", null, "Ir para os últimos 2 minutos", () => { SeekDay(DateTime.Now.AddMinutes(-2)); }));
             zoomText2 = ZoomButtons(dayRow);
             Btn views = null;
-            views = dayRow.Right(new Btn("Posições", Glyph.Pin, "Enquadramentos salvos desta câmera (teclas 1 a 9)", () => ShowViews(views)));
+            views = dayRow.Left(new Btn("Posições", Glyph.Pin, "Enquadramentos salvos desta câmera (teclas 1 a 9)", () => ShowViews(views)));
             convertBtn = dayRow.Right(new Btn("Converter para MP4", Glyph.Download, "Criar um MP4 deste arquivo, em segundo plano", () => { downloads.Add(new Job { Source = fileOpen, Title = Path.GetFileNameWithoutExtension(fileOpen) }); }));
-            cutBtn = dayRow.Right(new Btn("Baixar trecho", Glyph.Download, "Escolher um trecho e baixar em MP4, em segundo plano", () => Cutting(true)));
+            cutBtn = dayRow.Right(new Btn("Baixar", Glyph.Download, "Escolher um trecho e baixar em MP4, em segundo plano", () => Cutting(true)));
             cutSave = dayRow.Right(new Btn("Baixar MP4", null, "Baixar o trecho marcado. Você pode continuar usando o app", SaveCut) { Primary = true });
             cutCancel = dayRow.Right(new Btn("Cancelar", null, null, () => Cutting(false)));
             saveBtn = cutSave;
             replayOnly = new[] { prev, dayBtn, next, recent };
+            manyBtn = many;
 
             play = playRow.Left(new Btn("", Glyph.Pause, "Reproduzir ou pausar (Espaço)", TogglePlay) { Primary = true, Width = Theme.S(52) });
             playRow.Left(new Btn("−10 s", null, "Voltar 10 segundos (←)", () => Skip(-10)));
@@ -246,12 +245,15 @@ namespace PrimeCameras
             playRow.Left(new Btn("", Glyph.Step, "Avançar um quadro (.)", StepFrame));
             speeds = playRow.Left(new Segmented("¼x", "½x", "1x", "2x", "4x", "8x", "16x") { Index = 2 });
             speeds.Picked += i => SetSpeed(i);
+            playRow.Left(new Btn("Foto", Glyph.Camera, "Salvar uma foto (F)", Photo));
             playRow.Right(new Btn("", Glyph.Full, "Tela cheia (F11)", ToggleFull));
             sound2 = playRow.Right(new Btn("", Glyph.Mute, "Som (M)", ToggleSound));
-            playRow.Right(new Btn("Foto", Glyph.Camera, "Salvar uma foto (F)", Photo));
-            line.Seek += SeekTo;
+            line.Seek += p => replay.SeekOffset(p);
+            line.Pick += (lane, add) => { var t = (Track)lane; if (add || !t.Selected || replay.Many) replay.Pick(t, add); };
+            line.PickAll += replay.PickAll;
+            line.Align += replay.Align;
+            line.Remove += lane => replay.Leave((Track)lane);
             line.CutChanged += CutLabel;
-            replay.Expand += ToggleFull;
             Cutting(false);
         }
 
@@ -261,19 +263,21 @@ namespace PrimeCameras
             if (modes == null || WindowState == FormWindowState.Minimized) return;
             int w = ClientSize.Width, h = ClientSize.Height;
             int top = full ? 0 : Theme.S(48), left = full ? 0 : Theme.S(264);
-            int foot = full && !replaying ? 0 : replaying ? Theme.S(48 + 62 + 56) : Theme.S(56);
+            int foot = full && !replaying ? 0 : replaying ? Theme.S(48 + 56) + line.Need : Theme.S(56);
             bar.Visible = side.Visible = !full;
             bar.SetBounds(0, 0, w, Theme.S(48));
             side.SetBounds(0, top, left, h - top);
             var main = new Rectangle(left, top, w - left, Math.Max(10, h - top - foot));
             grid.Visible = !replaying;
             replay.Visible = replaying;
+            finds.Visible = replaying && finds.Search != null && !full;
+            if (finds.Visible) { int fw = Theme.S(292); finds.SetBounds(main.Right - fw, main.Y, fw, main.Height); main.Width -= fw; }
             liveRow.Visible = !replaying && !full;
             dayRow.Visible = line.Visible = playRow.Visible = replaying;
             if (replaying) replay.Bounds = main; else grid.Bounds = main;
             liveRow.SetBounds(left, h - Theme.S(56), w - left, Theme.S(56));
-            dayRow.SetBounds(left, main.Bottom, w - left, Theme.S(48));
-            line.SetBounds(left + Theme.S(16), main.Bottom + Theme.S(48), w - left - Theme.S(32), Theme.S(62));
+            dayRow.SetBounds(left, h - foot, w - left, Theme.S(48));
+            line.SetBounds(left + Theme.S(16), h - foot + Theme.S(48), w - left - Theme.S(32), line.Need);
             playRow.SetBounds(left, h - Theme.S(56), w - left, Theme.S(56));
             if (empty != null) empty.Bounds = Rectangle.FromLTRB(left, top, w, h);
             PlaceToast();
@@ -327,7 +331,7 @@ namespace PrimeCameras
         {
             if (MessageBox.Show(this, "Remover \"" + s.Device.Name + "\" deste app? O gravador e o SIM Next não mudam.", "Prime Câmeras", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
             foreach (var t in grid.Tiles) if (t.Session == s) t.Assign(null, -1);
-            if (replaySession == s) { replay.CloseVideo(); replaySession = null; GoLive(); }
+            if (replaying && fileOpen == null) { replay.LeaveAll(s); if (replay.Main == null) GoLive(); }
             s.Close();
             sessions.Remove(s);
             config.Devices.Remove(s.Device);
@@ -371,12 +375,12 @@ namespace PrimeCameras
                 var target = session != null ? session.Device : data == null ? null : data.Devices.FirstOrDefault(x => Same(x, row));
                 if (target == null) { if (!added.Any(x => Same(x, row))) added.Add(row); continue; }
                 target.Name = row.Name; target.Host = row.Host; target.Port = row.Port; target.Serial = row.Serial;
-                target.Cloud = row.Cloud; target.Compat = row.Compat; target.User = row.User; target.Secret = row.Secret;
+                target.Cloud = row.Cloud; target.Compat = row.Compat; target.User = row.User; if (target.Password != row.Password) target.Secret = row.Secret;
                 if (session == null) { if (!added.Contains(target)) added.Add(target); }
                 else if (!updated.Contains(session)) updated.Add(session);
             }
             AddDevices(added, data);
-            foreach (var s in updated) s.Connect();
+            foreach (var s in updated) s.Start();
             int total = added.Count + updated.Count;
             Toast((total == 1 ? "1 gravador importado" : total + " gravadores importados") + " da planilha." + (problems.Count > 0 ? " Ficaram de fora: " + string.Join("; ", problems) + "." : ""), problems.Count > 0 ? 12 : 5, null);
         }
@@ -436,7 +440,7 @@ namespace PrimeCameras
         }
         void ShowAll(Session s)
         {
-            if (replaying) GoLive();
+            if (replaying) { ReplayMany(All(s), Moment); return; }
             int n = s.Device.Channels.Count, sd = 1;
             while (sd * sd < n && sd < GridSizes) sd++;
             foreach (var t in grid.Tiles) t.Assign(null, -1);
@@ -461,16 +465,18 @@ namespace PrimeCameras
             SaveCells();
         }
         void ClearSelected() { if (!replaying && grid.Selected != null && !grid.Selected.Empty) { grid.Selected.Assign(null, -1); if (grid.Big != null) grid.Toggle(grid.Big); SaveCells(); Refresh2(); } }
-        void ToggleFill() { config.Fill = !config.Fill; grid.SetFill(config.Fill); replay.Fill = config.Fill; replay.Place(); config.Save(); Refresh2(); }
+        void ToggleFill() { config.Fill = !config.Fill; grid.SetFill(config.Fill); replay.Fill = config.Fill; config.Save(); Refresh2(); }
 
         // --- Gravações ---
         void GoLive()
         {
             if (!replaying) return;
+            StopMarking();
+            CloseFind();
             Cutting(false);
             replaying = false;
             fileOpen = null;
-            replay.CloseVideo();
+            replay.Clear();
             grid.Live = true;
             modes.Index = 0;
             PerformLayout();
@@ -482,15 +488,11 @@ namespace PrimeCameras
         {
             if (replaying && fileOpen == null) return;
             var t = grid.Selected != null && !grid.Selected.Empty ? grid.Selected : grid.Tiles.FirstOrDefault(x => !x.Empty);
-            if (t == null)
-            {
-                ShowReplay();
-                replay.Title = "Escolha uma câmera na lista";
-                replay.Hint = "";
-                replay.Invalidate();
-                return;
-            }
-            Replay(t.Session, t.Channel, DateTime.Now.AddMinutes(-2));
+            if (t != null) { Replay(t.Session, t.Channel, DateTime.Now.AddMinutes(-2)); return; }
+            fileOpen = null;
+            replay.Clear();
+            replay.Hint = "Escolha uma ou mais câmeras na lista";
+            ShowReplay();
         }
         void ShowReplay()
         {
@@ -502,69 +504,110 @@ namespace PrimeCameras
             PerformLayout();
             Refresh2();
         }
-        void Replay(Session s, int ch, DateTime t)
+        static KeyValuePair<Session, int> Pair(Session s, int ch) { return new KeyValuePair<Session, int>(s, ch); }
+        void Replay(Session s, int ch, DateTime t) { ReplayMany(new[] { Pair(s, ch) }, t); }
+        void ReplayMany(IEnumerable<KeyValuePair<Session, int>> list, DateTime t)
         {
+            var many = list.ToList();
+            if (many.Count == 0) return;
+            Cutting(false);
             fileOpen = null;
             ShowReplay();
-            replaySession = s;
-            replayChannel = ch;
-            replay.Open(h => new Playback(s, ch, h), s.Device.Name + " · " + s.Device.ChannelName(ch));
-            replay.Video.Speed = Speeds[speeds.Index];
-            LoadDay(t);
-            Refresh2();
+            replay.Open(many, t, Speeds[speeds.Index]);
+            line.Range(86400);
+            if (many.Count > ReplayGrid.Limit) Toast("São mostradas até " + ReplayGrid.Limit + " câmeras de cada vez.", 5, null);
         }
-        void ChangeDay(DateTime d) { if (replaySession == null || fileOpen != null || d.Date > DateTime.Today) return; LoadDay(d.Date + line.Now.TimeOfDay); }
-        void LoadDay(DateTime t)
+        // O horário que está na tela, para abrir outras câmeras no mesmo ponto.
+        DateTime Moment { get { return replaying && fileOpen == null && replay.Main != null ? replay.Main.Now : DateTime.Now.AddMinutes(-2); } }
+        void PickCam(Session s, int ch)
         {
-            bool same = day == t.Date && line.Segments.Count > 0;
-            day = t.Date;
-            dayBtn.Label(day == DateTime.Today ? "Hoje, " + day.ToString("dd/MM") : day.ToString("ddd, dd/MM/yyyy"));
-            line.Segments = new List<Segment>();
-            line.Range(day, 86400);
-            line.Follow(t);
-            line.Message = "Procurando gravações…";
-            var s = replaySession; int ch = replayChannel; int mine = ++query;
-            s.Post(() =>
+            var t = fileOpen == null ? replay.Find(s, ch) : null;
+            if (t != null && replay.Many) { if (!t.Selected || replay.Selected.Count > 1) replay.Pick(t, false); }
+            else if (t == null) Replay(s, ch, Moment);
+        }
+        void JoinCam(Session s, int ch)
+        {
+            if (fileOpen != null) { Replay(s, ch, DateTime.Now.AddMinutes(-2)); return; }
+            var t = replay.Find(s, ch);
+            if (t != null) { if (replay.Many) replay.Leave(t); }
+            else if (!replay.Join(s, ch)) Toast("São mostradas até " + ReplayGrid.Limit + " câmeras de cada vez.", 5, null);
+        }
+        void ChooseMany(Control anchor)
+        {
+            var items = new List<object>();
+            var live = grid.Tiles.Where(t => !t.Empty).Select(t => Pair(t.Session, t.Channel)).ToList();
+            if (live.Count > 0) { items.Add("As " + live.Count + " câmeras da grade ao vivo"); items.Add((Action)(() => ReplayMany(live, Moment))); }
+            foreach (var x in sessions.Where(s => s.Device.Channels.Count > 0))
             {
-                List<Segment> found = null;
-                if (s.Login != IntPtr.Zero) found = s.Records(ch, t);
-                Session.Ui.Post(_ =>
-                {
-                    if (mine != query || replay.Video == null || !replaying) return;
-                    line.Segments = found ?? new List<Segment>();
-                    line.Message = found == null ? "Sem conexão com o gravador" : found.Count == 0 ? "Nenhuma gravação neste dia" : "";
-                    line.Invalidate();
-                    if (found == null) replay.Video.Error = "Sem conexão com o gravador";
-                    else if (found.Count > 0) SeekTo(t);
-                }, null);
-            });
+                var s = x;
+                items.Add("Todas de " + s.Device.Name + " (" + s.Device.Channels.Count + ")");
+                items.Add((Action)(() => ReplayMany(All(s), Moment)));
+            }
+            if (items.Count == 0) return;
+            var menu = Menus.New(items.ToArray());
+            menu.Items.Add(new ToolStripMenuItem("Ou clique no + ao lado de cada câmera na lista") { Enabled = false, Padding = new Padding(4, 5, 4, 5) });
+            menu.Show(anchor, new Point(0, -menu.GetPreferredSize(Size.Empty).Height - Theme.S(4)));
         }
-        // Cai sempre em um trecho gravado: o próximo, ou o fim do último.
-        DateTime Snap(DateTime t)
+        static IEnumerable<KeyValuePair<Session, int>> All(Session s) { return Enumerable.Range(0, s.Device.Channels.Count).Select(i => Pair(s, i)).ToList(); }
+
+        // Dia e horário na mesma janelinha.
+        void ChooseWhen()
         {
-            if (line.Segments.Count == 0) return t;
-            if (line.Segments.Any(s => s.Start <= t && t < s.End.AddSeconds(-1))) return t;
-            var next = line.Segments.FirstOrDefault(s => s.Start > t);
-            if (next != null) return next.Start;
-            var last = line.Segments[line.Segments.Count - 1];
-            var back = last.End.AddMinutes(-2);
-            return back < last.Start ? last.Start : back;
+            if (replay.Main == null || fileOpen != null) return;
+            var now = replay.Main.Now;
+            var cal = new MonthCalendar { MaxSelectionCount = 1, MaxDate = DateTime.Today.AddDays(1) };
+            if (now > cal.MinDate && now <= cal.MaxDate) cal.SetDate(now.Date);
+            var made = cal.Handle;   // só depois de criado ele informa o tamanho certo
+            cal.Size = cal.SingleMonthSize;
+            int pad = Theme.S(12);
+            var p = new Panel { BackColor = Theme.Panel, Size = new Size(Math.Max(cal.Width, Theme.S(250)) + pad * 2, cal.Height + pad * 3 + Theme.S(40)) };
+            cal.Location = new Point((p.Width - cal.Width) / 2, pad);
+            var hour = new Field("Horário, ex.: 14:30", false) { Location = new Point(pad, cal.Bottom + pad), Width = Theme.S(110) };
+            hour.Text = now.ToString("HH:mm:ss");
+            Popup pop = null;
+            Action go = () =>
+            {
+                var t = Hours(hour.Text);
+                if (t == null) { hour.Box.SelectAll(); hour.Box.Focus(); Toast("Horário inválido. Use, por exemplo, 14:30.", 4, null); return; }
+                pop.Close();
+                SeekDay(cal.SelectionStart.Date + t.Value);
+            };
+            hour.Box.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; go(); } };
+            var ok = new Btn("Ver gravação", null, null, go) { Primary = true };
+            ok.Location = new Point(p.Width - pad - ok.Width, hour.Top + Theme.S(2));
+            hour.Width = ok.Left - pad - Theme.S(8);
+            p.Controls.AddRange(new Control[] { cal, hour, ok });
+            pop = new Popup(p);
+            pop.Above(dayBtn);
+            hour.Box.SelectAll();
+            hour.Box.Focus();
         }
-        void SeekTo(DateTime t)
+        // Aceita 14, 14:30, 14h30, 1430 e 14:30:15.
+        public static TimeSpan? Hours(string text)
         {
-            if (replay.Video == null) return;
-            if (fileOpen == null) t = Snap(t);
-            replay.Video.Seek(t);
-            line.Follow(t);
+            var n = System.Text.RegularExpressions.Regex.Matches(text ?? "", @"\d+").Cast<System.Text.RegularExpressions.Match>().Select(x => x.Value).ToList();
+            if (n.Count == 1 && n[0].Length > 2) { var d = n[0].Length % 2 == 1 ? "0" + n[0] : n[0]; n = Enumerable.Range(0, d.Length / 2).Select(i => d.Substring(i * 2, 2)).ToList(); }
+            if (n.Count < 1 || n.Count > 3 || n.Any(x => x.Length > 2)) return null;
+            var v = n.Select(int.Parse).Concat(new[] { 0, 0 }).ToArray();
+            return v[0] < 24 && v[1] < 60 && v[2] < 60 ? new TimeSpan(v[0], v[1], v[2]) : (TimeSpan?)null;
         }
-        void Skip(int seconds) { if (replay.Video != null) SeekTo(replay.Video.Position.AddSeconds(seconds)); }
-        void TogglePlay() { if (replay.Video != null) { replay.Video.SetPaused(!replay.Video.Paused); Refresh2(); } }
-        void StepFrame() { if (replay.Video != null) { replay.Video.Step(); Refresh2(); } }
+        void SeekDay(DateTime t)
+        {
+            if (replay.Main == null || fileOpen != null || t.Date > DateTime.Today) return;
+            if (t.Date != replay.Main.Origin) Cutting(false);
+            replay.Seek(replay.Selected, t);
+        }
+        void ChangeDay(int days) { if (replay.Main != null) SeekDay(replay.Main.Now.AddDays(days)); }
+        void Skip(int seconds) { replay.Skip(seconds); }
+        void TogglePlay() { if (replay.Main != null) replay.Pause(!replay.Main.Clock.Paused); }
+        void StepFrame() { replay.Step(); }
         void SetSpeed(int i)
         {
             i = Math.Max(0, Math.Min(Speeds.Length - 1, i));
             speeds.Index = i;
-            if (replay.Video != null) { replay.Video.SetSpeed(Speeds[i]); if (replay.Video.Paused) TogglePlay(); }
+            if (replay.Main == null) return;
+            replay.Speed(Speeds[i]);
+            if (replay.Main.Clock.Paused) replay.Pause(false);
         }
         void PickFile()
         {
@@ -573,51 +616,70 @@ namespace PrimeCameras
         void OpenFile(string path)
         {
             Cutting(false);
-            query++;
             fileOpen = path;
-            replaySession = null;
             Empty();
             ShowReplay();
-            replay.Open(h => new Playback(path, h), Path.GetFileNameWithoutExtension(path));
-            if (replay.Video.Error != null) { var m = replay.Video.Error; GoLive(); Toast(m, 6, null); return; }
-            replay.Video.SetSpeed(Speeds[speeds.Index]);
-            line.Segments = new List<Segment>();
-            line.Message = "";
+            var error = replay.OpenFile(path, Speeds[speeds.Index]);
+            if (error != null) { GoLive(); Toast(error, 6, null); return; }
             Refresh2();
         }
+        // Entrou ou saiu câmera: a área das linhas do tempo muda de altura.
+        void Lanes()
+        {
+            line.Lanes = replay.Tracks.Cast<Lane>().ToList();
+            line.Main = replay.Main;
+            if (fileOpen != null && replay.Main != null && replay.Main.Segments.Count > 0) line.Range(replay.Main.Segments[0].End.Subtract(replay.Main.Origin).TotalSeconds);
+            if (line.Cutting && replay.Main == null) Cutting(false);
+            CutLabel();
+            PerformLayout();
+        }
 
-        // --- Recorte ---
+        // --- Recorte: o mesmo trecho de todas as câmeras selecionadas ---
         void Cutting(bool on)
         {
             line.Cutting = on;
             if (on)
             {
-                if (replay.Video == null || line.Segments.Count == 0) { line.Cutting = on = false; }
+                if (replay.Main == null || replay.Selected.All(t => t.Segments.Count == 0)) line.Cutting = on = false;
                 else
                 {
-                    line.CutA = replay.Video.Position;
-                    line.CutB = line.CutA.AddMinutes(1);
-                    line.Focus(line.CutA.AddSeconds(30), 600);
+                    line.CutFrom = Math.Min(replay.Main.Offset, line.Total - 60);
+                    line.CutTo = line.CutFrom + 60;
+                    line.Focus(line.CutFrom + 30, 600);
                     CutLabel();
                 }
             }
-            else if (fileOpen == null && line.Total == 86400) line.Range(line.Origin, 86400);
+            else if (fileOpen == null) line.Range(86400);
             dayRow.Show(cutBtn, !on);
             dayRow.Show(cutSave, on);
             dayRow.Show(cutCancel, on);
             line.Invalidate();
         }
-        void CutLabel() { var s = line.CutB - line.CutA; saveBtn.Label("Baixar MP4 · " + (s.TotalHours >= 1 ? s.ToString(@"h\:mm\:ss") : s.ToString(@"m\:ss"))); }
+        void CutLabel()
+        {
+            if (saveBtn == null || !line.Cutting) return;
+            var s = TimeSpan.FromSeconds(line.CutTo - line.CutFrom);
+            int n = replay.Selected.Count;
+            saveBtn.Label("Baixar " + (n > 1 ? n + " em " : "") + "MP4 · " + (s.TotalHours >= 1 ? s.ToString(@"h\:mm\:ss") : s.ToString(@"m\:ss")));
+        }
         void SaveCut()
         {
-            if (replaySession == null || replaySession.State != Link.Online) { Toast("Sem conexão com o gravador.", 4, null); return; }
-            downloads.Add(new Job { Session = replaySession, Channel = replayChannel, From = line.CutA, To = line.CutB, Title = replaySession.Device.ChannelName(replayChannel) + " · " + line.CutA.ToString("dd/MM HH:mm:ss") });
-            Cutting(false);
+            var ok = new List<Track>();
+            var skip = new List<string>();
+            foreach (var t in replay.Selected)
+            {
+                DateTime a = t.Origin.AddSeconds(line.CutFrom), b = t.Origin.AddSeconds(line.CutTo);
+                if (t.Session == null || t.Session.State != Link.Online) skip.Add(t.Name + " (sem conexão)");
+                else if (!t.Segments.Any(s => s.Start < b && s.End > a)) skip.Add(t.Name + " (sem gravação)");
+                else { ok.Add(t); downloads.Add(new Job { Session = t.Session, Channel = t.Channel, From = a, To = b, Title = t.Session.Device.ChannelName(t.Channel) + " · " + a.ToString("dd/MM HH:mm:ss") }); }
+            }
+            if (skip.Count > 0) Toast((ok.Count == 0 ? "Nada para baixar: " : "Ficaram de fora: ") + string.Join(", ", skip) + ".", 8, null);
+            if (ok.Count > 0) Cutting(false);
         }
 
         // --- Comum ---
-        VideoBox Box { get { return replaying ? (replay.Video == null ? null : replay) : grid.Selected != null && grid.Selected.HasVideo ? (VideoBox)grid.Selected : null; } }
-        string Cam { get { return replaying ? (replaySession == null ? "" : replaySession.Device.Id + ":" + replayChannel) : grid.Selected == null ? "" : grid.Selected.Cam; } }
+        VideoBox Box { get { return replaying ? (replay.Main == null ? null : replay.Main.Box) : grid.Selected != null && grid.Selected.HasVideo ? (VideoBox)grid.Selected : null; } }
+        string Cam { get { return replaying ? (replay.Main == null ? "" : replay.Main.Cam) : grid.Selected == null ? "" : grid.Selected.Cam; } }
 
         void Refresh2()
         {
@@ -630,15 +692,26 @@ namespace PrimeCameras
             fit.Label(config.Fill ? "Preencher" : "Original");
             sound.Icon = sound2.Icon = soundOn ? Glyph.Volume : Glyph.Mute;
             sound.On = sound2.On = soundOn;
-            play.Icon = replay.Video != null && !replay.Video.Paused ? Glyph.Pause : Glyph.Play;
-            foreach (var x in replayOnly) dayRow.Show(x, fileOpen == null);
+            var main = replay.Main;
+            play.Icon = main != null && !main.Clock.Paused ? Glyph.Pause : Glyph.Play;
+            if (main != null)
+            {
+                speeds.Index = Math.Max(0, Array.IndexOf(Speeds, main.Clock.Speed));
+                if (fileOpen == null) dayBtn.Label(main.Origin == DateTime.Today ? "Hoje, " + main.Origin.ToString("dd/MM") : main.Origin.ToString("ddd, dd/MM/yyyy"));
+            }
+            line.Main = main;
+            line.Together = replay.Together;
+            CutLabel();
+            foreach (var x in replayOnly) dayRow.Show(x, fileOpen == null && main != null);
+            dayRow.Show(manyBtn, fileOpen == null);
             dayRow.Show(cutBtn, fileOpen == null && !line.Cutting);
             dayRow.Show(convertBtn, fileOpen != null && fileOpen.EndsWith(".dav", StringComparison.OrdinalIgnoreCase));
-            var on = replaying ? (IEnumerable<string>)new string[0] : grid.Tiles.Where(t => !t.Empty).Select(t => t.Cam);
+            var on = replaying ? replay.Tracks.Select(t => t.Cam) : grid.Tiles.Where(t => !t.Empty).Select(t => t.Cam);
             var cam = Cam;
-            if (cams.Current != cam || !cams.OnScreen.SetEquals(on)) { cams.Current = cam; cams.OnScreen = new HashSet<string>(on); cams.Invalidate(); }
+            if (cams.Multi != replaying || cams.Current != cam || !cams.OnScreen.SetEquals(on)) { cams.Multi = replaying; cams.Current = cam; cams.OnScreen = new HashSet<string>(on); cams.Invalidate(); }
         }
         int ticks;
+        DateTime shownDay;
         void Tick()
         {
             ticks++;
@@ -646,19 +719,12 @@ namespace PrimeCameras
             replay.Tick();
             var want = soundOn && Box != null ? Box.Player : null;
             if (want != heard && (want == null || !want.Picture.IsEmpty)) { if (heard != null) heard.Sound(false); if (want != null) want.Sound(true); heard = want; }
-            var v = replay.Video;
-            if (replaying && v != null && ticks % 2 == 0)
+            if (replaying && ticks % 2 == 0)
             {
-                if (v.Error != null) { line.Message = v.Error; line.Invalidate(); }
-                if (fileOpen != null && line.Segments.Count == 0 && v.FileStart != default(DateTime))
-                {
-                    double n = v.Player.FileLength;
-                    line.Range(v.FileStart, n);
-                    line.Segments.Add(new Segment { Start = v.FileStart, End = v.FileStart.AddSeconds(n) });
-                }
-                if (!line.Cutting) line.Follow(v.Position);
-                else { line.Now = v.Position; line.Invalidate(); }
+                if (replay.Main != null && replay.Main.Origin != shownDay) { shownDay = replay.Main.Origin; Refresh2(); }
+                line.Follow();
             }
+            if (ticks % 4 == 0 && finds.Search != null) finds.Tick();
             if (ticks % 4 == 0 && downloads.Busy) panel.Invalidate();
         }
         void ToggleSound() { soundOn = !soundOn; Refresh2(); }
@@ -669,7 +735,7 @@ namespace PrimeCameras
             var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "Prime Câmeras");
             Directory.CreateDirectory(folder);
             string name;
-            if (replaying) name = replay.Title + " " + replay.Video.Position.ToString("yyyy-MM-dd HH-mm-ss");
+            if (replaying) name = replay.Main.Name + " " + replay.Main.Now.ToString("yyyy-MM-dd HH-mm-ss");
             else name = grid.Selected.Session.Device.Name + " - " + grid.Selected.Session.Device.ChannelName(grid.Selected.Channel) + " " + DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss");
             foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '-');
             var file = Path.Combine(folder, name.Replace('·', '-') + ".jpg");
@@ -689,7 +755,7 @@ namespace PrimeCameras
         }
         void PlaceToast()
         {
-            int left = full ? 0 : Theme.S(264), foot = replaying ? Theme.S(166) : full ? 0 : Theme.S(56);
+            int left = full ? 0 : Theme.S(264), foot = replaying ? Theme.S(104) + line.Need : full ? 0 : Theme.S(56);
             toast.Location = new Point(left + (ClientSize.Width - left - toast.PreferredSize.Width) / 2, ClientSize.Height - foot - toast.PreferredSize.Height - Theme.S(20));
         }
 
@@ -713,6 +779,107 @@ namespace PrimeCameras
             }
             ResumeLayout();
             PerformLayout();
+        }
+
+        // --- Busca de pessoas e objetos ---
+        void Find()
+        {
+            if (marking) { StopMarking(); return; }
+            if (!replaying) GoReplay();
+            if (replay.Main == null) { Toast("Escolha uma câmera nas gravações para buscar.", 5, null); return; }
+            marking = findBtn.On = true;
+            replay.Pause(true);
+            replay.Marking(Marked);
+            Toast("Clique na pessoa, ou arraste em volta do objeto. Esc cancela.", 0, null);
+        }
+        void StopMarking()
+        {
+            if (!marking) return;
+            marking = findBtn.On = false;
+            replay.Marking(null);
+            toast.Visible = false;
+        }
+        void Marked(Track t, RectangleF r)
+        {
+            var at = t.Now;
+            var picture = t.Video.Player.Grab();
+            if (picture == null) { Toast("Espere a imagem aparecer e tente de novo.", 4, null); return; }
+            StopMarking();
+            Cursor = Cursors.WaitCursor;
+            var v = Vision.Get();
+            var f = Frame.From(picture, at);
+            picture.Dispose();
+            Cursor = Cursors.Default;
+            var area = new RectangleF(r.X * f.W, r.Y * f.H, r.Width * f.W, r.Height * f.H);
+            bool click = r.Width < 0.008f || r.Height < 0.008f;
+            Found who = null;
+            if (v != null)
+            {
+                var people = v.People(f, true).Where(x => x.Score > 0.35f).ToList();
+                var mid = new PointF(area.X + area.Width / 2, area.Y + area.Height / 2);
+                // Clique: a menor pessoa que contém o ponto. Arrasto: a que mais coincide com a área.
+                who = click ? people.Where(x => x.Box.Contains(mid)).OrderBy(x => x.Box.Width * x.Box.Height).FirstOrDefault() : people.Where(x => Vision.Overlap(x.Box, area) > 0.35f).OrderByDescending(x => Vision.Overlap(x.Box, area)).FirstOrDefault();
+            }
+            if (click && who == null) { Toast(v == null ? Vision.Problem : "Não achei uma pessoa nesse ponto. Arraste em volta dela, ou do objeto.", 6, null); return; }
+            var box = who != null ? who.Box : area;
+            var source = new Source { Session = t.Session, Channel = t.Channel, File = t.File };
+            // Os outros da imagem ajudam a separar pessoas com o mesmo uniforme.
+            var others = who == null ? new List<float[]>() : v.People(f, true).Where(x => x.Score > 0.45f && Vision.Overlap(x.Box, box) < 0.3f).Take(8).Select(x => v.Look(f, x.Box)).ToList();
+            AskSearch(source, at, f, box, others, who != null || v != null && area.Height > area.Width * 1.3f && area.Height > f.H * 0.12f ? v.Look(f, box) : null);
+        }
+        void AskSearch(Source source, DateTime at, Frame f, RectangleF box, List<float[]> others, float[] look)
+        {
+            float side = Math.Max(box.Width, box.Height) * 1.1f;
+            var thumb = f.Cut(new RectangleF(box.X + box.Width / 2 - side / 2, box.Y + box.Height / 2 - side / 2, side, side), 96, 96);
+            StartSearch(source, new SearchPlan { At = at, Look = look, Others = others, Area = new RectangleF(box.X / f.W, box.Y / f.H, box.Width / f.W, box.Height / f.H) }, thumb);
+        }
+        void StartSearch(Source source, SearchPlan plan, Bitmap thumb)
+        {
+            var places = new List<KeyValuePair<string, List<Source>>>();
+            Action<string, List<Source>> add = (name, list) => { if (list.Count > 0 && !places.Any(p => p.Value.Count == list.Count)) places.Add(new KeyValuePair<string, List<Source>>(name + (list.Count > 1 ? " (" + list.Count + ")" : ""), list)); };
+            add("Só esta", new List<Source> { source });
+            if (source.File == null)
+            {
+                Func<Session, IEnumerable<Source>> of = s => Enumerable.Range(0, s.Device.Channels.Count).Select(i => new Source { Session = s, Channel = i });
+                // A câmera de origem vai primeiro: os resultados mais prováveis aparecem logo.
+                Func<IEnumerable<Source>, List<Source>> order = l => l.OrderBy(x => x.Session == source.Session && x.Channel == source.Channel ? 0 : x.Session == source.Session ? 1 : 2).ToList();
+                add("Na tela", order(replay.Tracks.Where(x => x.Session != null).Select(x => new Source { Session = x.Session, Channel = x.Channel })));
+                add("Este gravador", order(of(source.Session)));
+                add("Todas", order(sessions.Where(s => s.State == Link.Online).SelectMany(of)));
+            }
+            using (var d = new SearchDialog(plan, thumb, plan.Look != null, places)) if (d.ShowDialog(this) != DialogResult.OK) return;
+            plan.Title = plan.Kind == SearchKind.Person ? "Onde a pessoa andou" : plan.Kind == SearchKind.Left ? "Quem deixou o objeto" : "Quem levou o objeto";
+            CloseFind();
+            var search = new Search(plan, thumb);
+            finds.Search = search;
+            search.Start();
+            PerformLayout();
+        }
+        void FollowPerson(Sighting s)
+        {
+            var look = s.Looks.FirstOrDefault();
+            if (look == null) return;
+            var square = new Bitmap(96, 96);
+            using (var g = Graphics.FromImage(square)) g.DrawImage(s.Thumb, 20, 0, 56, 96);
+            StartSearch(s.Source, new SearchPlan { At = s.Best, Look = look, Others = finds.Search.Results().Where(x => x != s).SelectMany(x => x.Looks.Take(1)).ToList(), Area = s.Box }, square);
+        }
+        void CloseFind()
+        {
+            if (finds.Search == null) return;
+            finds.Search.Cancel();
+            finds.Search = null;
+            PerformLayout();
+        }
+        // Leva todas as câmeras da tela para o momento, incluindo a do resultado se ela não estiver lá.
+        void GoSighting(Source s, DateTime t)
+        {
+            if (s.File != null) { if (fileOpen != s.File) OpenFile(s.File); replay.Pause(false); replay.Seek(replay.Tracks.ToList(), t); return; }
+            if (fileOpen != null || replay.Find(s.Session, s.Channel) == null && !replay.Join(s.Session, s.Channel)) { Replay(s.Session, s.Channel, t); return; }
+            replay.PickAll();
+            replay.Pause(false);
+            replay.Main = replay.Find(s.Session, s.Channel);
+            replay.Seek(replay.Tracks.ToList(), t);
+            Refresh2();
         }
 
         // --- Posições salvas ---
@@ -798,8 +965,10 @@ namespace PrimeCameras
             if (focus is TextBox) return base.ProcessCmdKey(ref msg, key);
             if (key == Keys.Escape)
             {
-                if (line.Cutting) Cutting(false);
+                if (marking) StopMarking();
+                else if (line.Cutting) Cutting(false);
                 else if (full) ToggleFull();
+                else if (replaying && replay.Shrink()) { }
                 else if (!replaying && grid.Big != null) grid.Toggle(grid.Big);
                 else if (Box != null) Box.ResetView();
                 return true;
@@ -818,12 +987,14 @@ namespace PrimeCameras
                 case Keys.D0: case Keys.NumPad0: if (Box != null) Box.ResetView(); return true;
                 case Keys.M: ToggleSound(); return true;
                 case Keys.F: Photo(); return true;
-                case Keys.Delete: ClearSelected(); return true;
+                case Keys.B: Find(); return true;
+                case Keys.Delete: if (replaying && replay.Many) replay.Leave(replay.Main); else ClearSelected(); return true;
             }
             if (replaying)
                 switch (key)
                 {
                     case Keys.Space: TogglePlay(); return true;
+                    case Keys.Control | Keys.A: replay.PickAll(); return true;
                     case Keys.Left: Skip(-10); return true;
                     case Keys.Right: Skip(10); return true;
                     case Keys.Up: SetSpeed(speeds.Index + 1); return true;
@@ -893,13 +1064,14 @@ namespace PrimeCameras
             config.Save();
             Hide();
             downloads.CancelAll();
+            if (finds.Search != null) finds.Search.Cancel();
             // Sai na hora para quem usa; dá um instante para avisar os gravadores.
-            replay.CloseVideo();
+            replay.Close();
             foreach (var t in grid.Tiles) t.Release();
             var done = new CountdownEvent(sessions.Count + 1);
             foreach (var s in sessions) { s.Close2(() => done.Signal()); }
             done.Signal();
-            done.Wait(1500);
+            done.Wait(4000);   // a janela já sumiu; sem o aviso, o gravador segura a conexão antiga
             Environment.Exit(0);
         }
     }

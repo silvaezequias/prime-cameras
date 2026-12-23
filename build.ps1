@@ -11,6 +11,10 @@ if (-not (Test-Path "$build\icon.ico")) { & (Join-Path $PSScriptRoot 'make-icon.
 $exe = if ($Simula) { "$build\PrimeCamerasTeste.exe" } else { "$dist\PrimeCameras.exe" }
 $opts = @('/nologo', '/optimize+', '/target:winexe', '/platform:x64', '/codepage:65001', '/utf8output', "/out:$exe",
     "/win32icon:$build\icon.ico", "/win32manifest:$PSScriptRoot\src\app.manifest", '/r:System.Security.dll', '/r:System.Web.Extensions.dll', '/r:System.Data.dll', '/r:System.IO.Compression.dll', '/r:System.Xml.Linq.dll')
+# Motor de IA do próprio Windows, para o reconhecimento
+$meta = "$env:WINDIR\System32\WinMetadata"; $net = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"
+$opts += "/r:$meta\Windows.AI.winmd", "/r:$meta\Windows.Foundation.winmd", "/r:$meta\Windows.Storage.winmd", "/r:$net\System.Runtime.dll", "/r:$net\System.Runtime.WindowsRuntime.dll", "/r:$net\System.Runtime.InteropServices.WindowsRuntime.dll"
+$opts += "/resource:$PSScriptRoot\modelos\detector.onnx,detector.onnx", "/resource:$PSScriptRoot\modelos\pessoa.onnx,pessoa.onnx", "/resource:$PSScriptRoot\modelos\licencas.txt,licencas.txt"
 if ($Simula) { $opts += '/define:SIMULA' }
 & $csc @opts "$PSScriptRoot\src\*.cs"
 if ($LASTEXITCODE) { throw 'Falha na compilação.' }

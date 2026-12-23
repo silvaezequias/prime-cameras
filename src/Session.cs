@@ -48,7 +48,7 @@ namespace PrimeCameras
     {
         static readonly object gate = new object();
         static object adapter;
-        static MethodInfo add, del;
+        static MethodInfo add, del, query;
 
         // Os serviços que a biblioteca pede (telemetria e ajustes do SIM Next) não existem aqui: respondem vazio.
         class Empty : RealProxy
@@ -89,6 +89,17 @@ namespace PrimeCameras
             int local = ((IPEndPoint)l.LocalEndpoint).Port;
             l.Stop();
             return Convert.ToInt32(add.Invoke(adapter, new object[] { id, serial, (ushort)remotePort, (ushort)local }));
+        }
+        // O gravador está ligado e registrado na nuvem?
+        public static bool Registered(string serial)
+        {
+            if (query == null)
+            {
+                var a = AppDomain.CurrentDomain.GetAssemblies().FirstOrDefault(x => x.GetName().Name == "Libt2uWrapper");
+                var t = a == null ? null : a.GetType("Libt2uWrapper.Libt2u");
+                query = t == null ? null : t.GetMethod("t2u_query");
+            }
+            return query != null && Convert.ToInt32(query.Invoke(null, new object[] { serial })) == 1;
         }
         public static void Close(long id, int port)
         {
@@ -156,6 +167,12 @@ namespace PrimeCameras
             Ui.Post(_ => { if (Changed != null) Changed(this); }, null);
         }
 
+        // Ao abrir o app: uma senha já recusada não é repetida, porque cada tentativa conta para o bloqueio da conta.
+        public void Start()
+        {
+            if (!string.IsNullOrEmpty(Device.Secret) && Device.Refused == Device.Secret) { AuthProblem = true; Set(Link.Failed, "Senha recusada. Clique para corrigir"); }
+            else Connect();
+        }
         public void Connect() { failures = 0; AuthProblem = false; State = Link.Connecting; Post(DoConnect); }
 
         public void Close()
@@ -206,16 +223,18 @@ namespace PrimeCameras
                     error = SignIn("127.0.0.1", tunnel, Net.CapP2P, password);
                     if (error != null && !AuthProblem) error = SignIn("127.0.0.1", tunnel, Net.CapTcp, password);
                 }
-                else error = cloud ? "Fora do ar na Intelbras Cloud" : "Não respondeu na rede";
+                else error = !cloud ? "Não respondeu na rede" : Cloud.Registered(Device.Serial) ? "A nuvem não completou a conexão" : "Desligado ou sem internet";
             }
             catch (Exception e) { error = e.GetBaseException().Message; }
             if (error == null)
             {
                 failures = 0;
+                Device.Refused = null;
                 Log.Write(Device.Name, "login em " + sw.ElapsedMilliseconds + " ms");
                 Set(Link.Online, "");
                 return;
             }
+            if (AuthProblem) Device.Refused = Device.Secret;
             Set(Link.Failed, error);
             if (!AuthProblem) RetryIn(Math.Min(60, 5 << Math.Min(4, failures++)));
         }
@@ -310,7 +329,10 @@ namespace PrimeCameras
         // Gravações de um dia. Deve rodar na fila do gravador.
         public List<Segment> Records(int channel, DateTime day)
         {
-            if (Simulated) return SimRecords(day);
+#if SIMULA
+            if (Device.Name.Contains("LENTO")) Thread.Sleep(9000);
+#endif
+            if (Simulated) return SimRecords(day, channel);
             var list = new List<Segment>();
             var a = new NetTime(day.Date);
             var b = new NetTime(day.Date.AddSeconds(86399));
@@ -359,16 +381,17 @@ namespace PrimeCameras
             if (Device.Name.Contains("FALHA")) { AuthProblem = true; Set(Link.Failed, "Senha incorreta"); return; }
             Login = (IntPtr)id; Route = "simulação"; Set(Link.Online, "");
         }
-        static List<Segment> SimRecords(DateTime d)
+        static List<Segment> SimRecords(DateTime d, int channel)
         {
             Thread.Sleep(200);
             d = d.Date;
+            if (channel == 3) return new List<Segment> { new Segment { Start = d, End = d.AddHours(10).AddSeconds(20) }, new Segment { Start = d.AddHours(10).AddSeconds(50), End = d.AddHours(18) } };
             return new List<Segment> { new Segment { Start = d, End = d.AddHours(7.5) }, new Segment { Start = d.AddHours(7.5), End = d.AddHours(9), Event = true }, new Segment { Start = d.AddHours(9), End = d.AddHours(11.8) }, new Segment { Start = d.AddHours(12), End = d.AddHours(12.5), Event = true }, new Segment { Start = d.AddHours(12.5), End = d.AddHours(18) } };
         }
 #else
         const bool Simulated = false;
         void Simulate() { }
-        static List<Segment> SimRecords(DateTime d) { return null; }
+        static List<Segment> SimRecords(DateTime d, int channel) { return null; }
 #endif
     }
 }

@@ -66,7 +66,7 @@ namespace PrimeCameras
     // Ícones da fonte Segoe MDL2 Assets, que já vem no Windows 10 e 11.
     public static class Glyph
     {
-        public const string Play = "\uE768", Pause = "\uE769", Volume = "\uE767", Mute = "\uE74F", Camera = "\uE722", Full = "\uE740", ExitFull = "\uE73F", Add = "\uE710",
+        public const string Play = "\uE768", Pause = "\uE769", Volume = "\uE767", Mute = "\uE74F", Camera = "\uE722", Full = "\uE740", ExitFull = "\uE73F", Add = "\uE710", Check = "\uE73E", Group = "\uF0E2",
             More = "\uE712", Close = "\uE8BB", Min = "\uE921", Max = "\uE922", Restore = "\uE923", Search = "\uE721", Open = "\uE8E5", Cut = "\uE8C6", Next = "\uE76C", Prev = "\uE76B",
             Down = "\uE70D", Right = "\uE76C", Up = "\uE70E", Left = "\uE76B", ZoomIn = "\uE8A3", ZoomOut = "\uE71F", Pin = "\uE718", Move = "\uE7AD", Step = "\uE893", Delete = "\uE74D", Fit = "\uE9A6", Refresh = "\uE72C", Folder = "\uE838", Download = "\uE896";
     }
@@ -144,7 +144,7 @@ namespace PrimeCameras
             this.items = items;
             Height = Theme.S(36);
             edges = new int[items.Length + 1];
-            for (int i = 0; i < items.Length; i++) edges[i + 1] = edges[i] + Math.Max(Theme.S(36), TextRenderer.MeasureText(items[i], Theme.Bold, Size.Empty, TextFormatFlags.NoPadding).Width + Theme.S(22));
+            for (int i = 0; i < items.Length; i++) edges[i + 1] = edges[i] + Math.Max(Theme.S(36), TextRenderer.MeasureText(items[i], Theme.Bold, Size.Empty, TextFormatFlags.NoPadding).Width + Theme.S(items.Length > 5 ? 14 : 22));
             Width = edges[items.Length];
         }
         public int Index { get { return index; } set { if (index != value) { index = value; Invalidate(); } } }
@@ -274,128 +274,201 @@ namespace PrimeCameras
         }
     }
 
-    // Linha do tempo do dia: blocos gravados, posição atual e trecho marcado para recorte.
+    // Linhas do tempo, uma por câmera, na mesma régua: blocos gravados, posição e trecho marcado para baixar.
+    // Clique no nome escolhe só aquela câmera; com Shift, soma ou tira. Clique na faixa muda o horário das escolhidas.
     public class Timeline : Base
     {
-        public DateTime Origin = DateTime.Today;
+        public List<Lane> Lanes = new List<Lane>();
+        public Lane Main;
+        public bool Together = true;
         public double Total = 86400;
-        public List<Segment> Segments = new List<Segment>();
-        public DateTime Now;
         public bool Cutting;
-        public DateTime CutA, CutB;
-        public string Message = "";
-        public event Action<DateTime> Seek;
-        public event Action CutChanged;
+        public double CutFrom, CutTo;      // segundos desde o começo da régua
+        public event Action<double> Seek;
+        public event Action<Lane, bool> Pick;
+        public event Action<Lane> Remove;
+        public event Action CutChanged, PickAll, Align;
         double from, span = 86400;
-        int mouse = -1;
+        Point mouse = new Point(-1, -1);
         int drag;   // 1 = posição, 2 e 3 = início e fim do recorte, 4 = rolar
-        double grab;
-        DateTime preview;
+        double grab, preview;
+        bool labelDown;
 
-        public Timeline() { Height = Theme.S(62); Now = DateTime.Today; }
-        public void Range(DateTime origin, double total) { Origin = origin; Total = Math.Max(1, total); from = 0; span = Total; Invalidate(); }
-        public void Focus(DateTime t, double seconds)
-        {
-            span = Math.Min(Total, seconds);
-            from = Clamp((t - Origin).TotalSeconds - span / 2);
-            Invalidate();
-        }
+        public Timeline() { Height = Need; }
+        bool Many { get { return Lanes.Count > 1; } }
+        DateTime Origin { get { return Main != null ? Main.Origin : DateTime.Today; } }
+        int Left0 { get { return Many ? Theme.S(188) : 0; } }
+        int Wide { get { return Math.Max(1, Width - Left0); } }
+        int Top0 { get { return Theme.S(24); } }
+        int Pitch { get { return Theme.S(!Many ? 28 : Lanes.Count <= 4 ? 28 : Lanes.Count <= 8 ? 22 : 16); } }
+        int Bar { get { return Many ? Pitch - Theme.S(4) : Pitch; } }
+        public int Need { get { return Top0 + Math.Max(1, Lanes.Count) * Pitch + Theme.S(10); } }
+
+        public void Range(double total) { Total = Math.Max(1, total); from = 0; span = Total; Invalidate(); }
+        public void Focus(double at, double seconds) { span = Math.Min(Total, seconds); from = Clamp(at - span / 2); Invalidate(); }
         double Clamp(double f) { return Math.Max(0, Math.Min(Total - span, f)); }
-        float X(DateTime t) { return (float)(((t - Origin).TotalSeconds - from) / span * Width); }
-        DateTime T(int x) { return Origin.AddSeconds(Math.Max(0, Math.Min(Total - 1, from + (double)x / Math.Max(1, Width) * span))); }
-        public void Follow(DateTime t)
+        float X(double p) { return Left0 + (float)((p - from) / span * Wide); }
+        double P(int x) { return Math.Max(0, Math.Min(Total - 1, from + (double)(x - Left0) / Wide * span)); }
+        Lane At(int y) { int i = y < Top0 ? -1 : (y - Top0) / Pitch; return i >= 0 && i < Lanes.Count ? Lanes[i] : null; }
+        public void Follow()
         {
-            Now = t;
-            double p = (t - Origin).TotalSeconds;
-            if (drag == 0 && span < Total && (p > from + span * 0.95 || p < from)) from = Clamp(p - span * 0.1);
+            if (Main != null && !Cutting && drag == 0 && span < Total) { double p = Main.Offset; if (p > from + span * 0.95 || p < from) from = Clamp(p - span * 0.1); }
             Invalidate();
         }
         protected override void OnMouseWheel(MouseEventArgs e)
         {
-            double at = from + (double)e.X / Width * span;
+            int x = Math.Max(Left0, e.X);
+            double at = from + (double)(x - Left0) / Wide * span;
             span = Math.Max(Math.Min(60, Total), Math.Min(Total, span * (e.Delta > 0 ? 0.7 : 1 / 0.7)));
-            from = Clamp(at - (double)e.X / Width * span);
+            from = Clamp(at - (double)(x - Left0) / Wide * span);
             Invalidate();
         }
-        bool Near(DateTime t, int x) { return Math.Abs(X(t) - x) < Theme.S(8); }
+        bool Near(double p, int x) { return Math.Abs(X(p) - x) < Theme.S(8); }
+        static bool Adding { get { return (ModifierKeys & (Keys.Shift | Keys.Control)) != 0; } }
+        Rectangle Cross(int y) { return new Rectangle(Left0 - Theme.S(30), y, Theme.S(22), Bar); }
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left) { drag = 4; grab = from + (double)e.X / Width * span; return; }
-            drag = Cutting && Near(CutA, e.X) ? 2 : Cutting && Near(CutB, e.X) ? 3 : 1;
-            preview = T(e.X);
+            if (e.Button != MouseButtons.Left) { if (e.X >= Left0) { drag = 4; grab = from + (double)(e.X - Left0) / Wide * span; } return; }
+            var lane = At(e.Y);
+            if (e.X < Left0)
+            {
+                labelDown = true;
+                if (lane == null) { if (e.Y < Top0) { if (Lanes.Any(l => !l.Selected)) { if (PickAll != null) PickAll(); } else if (!Together && Align != null) Align(); } }
+                else if (e.X >= Cross(0).X && e.X <= Cross(0).Right) { if (Remove != null) Remove(lane); }
+                else if (Pick != null) Pick(lane, Adding);
+                return;
+            }
+            drag = Cutting && Near(CutFrom, e.X) ? 2 : Cutting && Near(CutTo, e.X) ? 3 : 1;
+            if (drag == 1 && Many && lane != null)
+            {
+                if (Adding) { drag = 0; if (Pick != null) Pick(lane, true); return; }
+                if (!lane.Selected && Pick != null) Pick(lane, false);
+            }
+            preview = P(e.X);
             Invalidate();
         }
         protected override void OnMouseMove(MouseEventArgs e)
         {
-            mouse = e.X;
-            if (drag == 1) preview = T(e.X);
-            else if (drag == 2) { CutA = T(e.X); if (CutA > CutB.AddSeconds(-1)) CutA = CutB.AddSeconds(-1); if (CutChanged != null) CutChanged(); }
-            else if (drag == 3) { CutB = T(e.X); if (CutB < CutA.AddSeconds(1)) CutB = CutA.AddSeconds(1); if (CutChanged != null) CutChanged(); }
-            else if (drag == 4) from = Clamp(grab - (double)e.X / Width * span);
-            Pointer(Cutting && (Near(CutA, e.X) || Near(CutB, e.X)));
+            mouse = e.Location;
+            if (drag == 1) preview = P(e.X);
+            else if (drag == 2) { CutFrom = Math.Min(P(e.X), CutTo - 1); if (CutChanged != null) CutChanged(); }
+            else if (drag == 3) { CutTo = Math.Max(P(e.X), CutFrom + 1); if (CutChanged != null) CutChanged(); }
+            else if (drag == 4) from = Clamp(grab - (double)(e.X - Left0) / Wide * span);
+            Cursor = Cutting && (Near(CutFrom, e.X) || Near(CutTo, e.X)) ? Cursors.SizeWE : Cursors.Hand;
             Invalidate();
             base.OnMouseMove(e);
         }
-        void Pointer(bool resize) { Cursor = resize ? Cursors.SizeWE : Cursors.Hand; }
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
             int d = drag;
             drag = 0;
-            if (d == 1) { Now = preview; if (Seek != null) Seek(preview); }
+            if (d == 1 && !labelDown && Seek != null) Seek(preview);
+            labelDown = false;
             Invalidate();
         }
-        protected override void OnMouseLeave(EventArgs e) { mouse = -1; base.OnMouseLeave(e); }
+        protected override void OnMouseLeave(EventArgs e) { mouse = new Point(-1, -1); base.OnMouseLeave(e); }
 
         static readonly int[] steps = { 1, 5, 10, 30, 60, 300, 600, 1800, 3600, 7200, 10800, 21600 };
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             g.Clear(Theme.Bg);
-            int top = Theme.S(24), h = Theme.S(28);
-            using (var b = new SolidBrush(Theme.Fill)) g.FillRectangle(b, 0, top, Width, h);
-            using (var normal = new SolidBrush(Theme.Dark ? Color.FromArgb(0x6E, 0x6E, 0x6E) : Color.FromArgb(0xA8, 0xA8, 0xA8)))
-            using (var hot = new SolidBrush(Theme.Ink))
-                foreach (var s in Segments)
+            int top = Top0, h = Bar, bottom = top + Math.Max(1, Lanes.Count) * Pitch;
+            var area = new Rectangle(Left0, 0, Width - Left0, Height);
+            g.SetClip(area);
+            Color plain = Theme.Dark ? Color.FromArgb(0x6E, 0x6E, 0x6E) : Color.FromArgb(0xA8, 0xA8, 0xA8);
+            using (var back = new SolidBrush(Theme.Fill))
+                for (int i = 0; i < Math.Max(1, Lanes.Count); i++)
                 {
-                    float a = Math.Max(0, X(s.Start)), b = Math.Min(Width, X(s.End));
-                    if (b < 0 || a > Width) continue;
-                    if (s.Event) g.FillRectangle(hot, a, top + h * 0.45f, Math.Max(1, b - a), h * 0.55f + 0.5f);
-                    else g.FillRectangle(normal, a, top, Math.Max(1, b - a), h);
-                    if (s.Event) g.FillRectangle(normal, a, top, Math.Max(1, b - a), h * 0.45f);
+                    int y = top + i * Pitch;
+                    g.FillRectangle(back, Left0, y, Wide, h);
+                    if (i >= Lanes.Count) break;
+                    var lane = Lanes[i];
+                    int alpha = lane.Selected ? 255 : 90;
+                    using (var normal = new SolidBrush(Color.FromArgb(alpha, plain)))
+                    using (var hot = new SolidBrush(Color.FromArgb(alpha, Theme.Ink)))
+                        foreach (var s in lane.Segments)
+                        {
+                            float a = Math.Max(Left0, X((s.Start - lane.Origin).TotalSeconds)), b = Math.Min(Width, X((s.End - lane.Origin).TotalSeconds));
+                            if (b < Left0 || a > Width) continue;
+                            if (s.Event) { g.FillRectangle(hot, a, y + h * 0.45f, Math.Max(1, b - a), h * 0.55f + 0.5f); g.FillRectangle(normal, a, y, Math.Max(1, b - a), h * 0.45f); }
+                            else g.FillRectangle(normal, a, y, Math.Max(1, b - a), h);
+                        }
+                    if (lane.Message != "") Theme.Write(g, lane.Message, Theme.SmallBold, Theme.Text, new Rectangle(Left0, y, Wide, h), TextFormatFlags.HorizontalCenter);
                 }
-            double min = span / Math.Max(1, Width / Theme.S(76));
+            Ruler(g, top, bottom);
+            if (Cutting)
+            {
+                float a = X(CutFrom), b = X(CutTo);
+                for (int i = 0; i < Lanes.Count; i++)
+                    if (Lanes[i].Selected)
+                    {
+                        using (var br = new SolidBrush(Color.FromArgb(90, Theme.Ink))) g.FillRectangle(br, a, top + i * Pitch, b - a, h);
+                        using (var p = new Pen(Theme.Ink, Theme.S(2))) g.DrawRectangle(p, a, top + i * Pitch, b - a, h);
+                    }
+                float mid = (top + bottom) / 2f;
+                foreach (var x in new[] { a, b }) Theme.FillRound(g, Theme.Ink, new RectangleF(x - Theme.S(4), mid - Theme.S(9), Theme.S(8), Theme.S(14)), Theme.S(4));
+            }
+            // Cada câmera tem o seu ponteiro. Quando andam juntas, vira uma linha só.
+            for (int i = 0; i < Lanes.Count; i++)
+            {
+                var lane = Lanes[i];
+                float x = X(drag == 1 && lane.Selected ? preview : lane.Offset);
+                if (x < Left0 - 1 || x > Width + 1) continue;
+                using (var p = new Pen(lane.Selected ? Theme.Ink : Theme.Muted, Theme.S(2))) g.DrawLine(p, x, i == 0 || lane == Main ? Theme.S(20) : top + i * Pitch - Theme.S(4), x, top + i * Pitch + h + (i == Lanes.Count - 1 ? Theme.S(6) : 0));
+            }
+            if (Main != null) Mark(g, X(drag == 1 && Main.Selected ? preview : Main.Offset), drag == 1 && Main.Selected ? preview : Main.Offset, true);
+            if (mouse.X >= Left0 && drag == 0) { using (var p = new Pen(Theme.Muted)) g.DrawLine(p, mouse.X, Theme.S(20), mouse.X, bottom + Theme.S(2)); Mark(g, mouse.X, P(mouse.X), false); }
+            g.ResetClip();
+            if (Many) Labels(g, top, h);
+        }
+        void Ruler(Graphics g, int top, int bottom)
+        {
+            double min = span / Math.Max(1, Wide / Theme.S(76));
             int step = steps.FirstOrDefault(x => x >= min);
             if (step == 0) step = 21600;
-            double first = Math.Ceiling((from + Origin.TimeOfDay.TotalSeconds) / step) * step - Origin.TimeOfDay.TotalSeconds;
+            double shift = Origin.TimeOfDay.TotalSeconds, first = Math.Ceiling((from + shift) / step) * step - shift;
             using (var p = new Pen(Theme.Rule))
                 for (double t = first; t < from + span; t += step)
                 {
-                    float x = X(Origin.AddSeconds(t));
-                    g.DrawLine(p, x, top - Theme.S(4), x, top + h);
+                    float x = X(t);
+                    g.DrawLine(p, x, top - Theme.S(4), x, bottom - Theme.S(Many ? 4 : 0));
                     var r = new Rectangle((int)x + 3, 0, Theme.S(70), top);
                     if (r.Right < Width + Theme.S(24)) Theme.Write(g, Origin.AddSeconds(t).ToString(step < 60 ? "HH:mm:ss" : "HH:mm"), Theme.Small, Theme.Muted, r, TextFormatFlags.NoPadding);
                 }
-            if (Message != "") Theme.Write(g, Message, Theme.SmallBold, Theme.Text, new Rectangle(0, top, Width, h), TextFormatFlags.HorizontalCenter);
-            if (Cutting)
-            {
-                float a = X(CutA), b = X(CutB);
-                using (var br = new SolidBrush(Color.FromArgb(90, Theme.Ink))) g.FillRectangle(br, a, top, b - a, h);
-                using (var p = new Pen(Theme.Ink, Theme.S(2))) g.DrawRectangle(p, a, top, b - a, h);
-                foreach (var x in new[] { a, b }) Theme.FillRound(g, Theme.Ink, new RectangleF(x - Theme.S(4), top + h / 4f, Theme.S(8), h / 2f), Theme.S(4));
-            }
-            var now = drag == 1 ? preview : Now;
-            Mark(g, X(now), now, top, h, true);
-            if (mouse >= 0 && drag == 0) Mark(g, mouse, T(mouse), top, h, false);
         }
-        void Mark(Graphics g, float x, DateTime t, int top, int h, bool solid)
+        void Labels(Graphics g, int top, int h)
         {
-            if (x < -1 || x > Width + 1) return;
-            var s = t.ToString("HH:mm:ss");
+            bool some = Lanes.Any(l => !l.Selected), over = mouse.Y >= 0 && mouse.Y < top && mouse.X < Left0;
+            string head = some ? "Selecionar todas" : !Together ? "Igualar horários" : Lanes.Count + " câmeras juntas";
+            bool button = some || !Together;
+            var hr = new Rectangle(0, 0, Left0 - Theme.S(8), Theme.S(20));
+            if (button) Theme.FillRound(g, over ? Theme.FillHover : Theme.Fill, hr, Theme.S(6));
+            Theme.Write(g, head, Theme.SmallBold, button ? Theme.Text : Theme.Muted, new Rectangle(Theme.S(8), 0, hr.Width - Theme.S(12), hr.Height), TextFormatFlags.NoPadding);
+            for (int i = 0; i < Lanes.Count; i++)
+            {
+                var lane = Lanes[i];
+                int y = top + i * Pitch;
+                bool hot = mouse.X >= 0 && mouse.X < Left0 && At(mouse.Y) == lane;
+                var r = new Rectangle(0, y, Left0 - Theme.S(8), h);
+                if (lane.Selected) Theme.FillRound(g, Theme.Ink, r, Theme.S(6)); else if (hot) Theme.FillRound(g, Theme.Fill, r, Theme.S(6));
+                Color fore = lane.Selected ? Theme.OnInk : Theme.Muted;
+                // A hora aparece quando ela não acompanha a principal; o X, com o ponteiro em cima.
+                string side = hot ? "" : Main == null || Math.Abs((lane.Now - Main.Now).TotalSeconds) < 2 ? "" : lane.Origin != Main.Origin ? lane.Now.ToString("dd/MM HH:mm") : lane.Now.ToString("HH:mm:ss");
+                int w = hot ? Theme.S(24) : side == "" ? 0 : TextRenderer.MeasureText(side, Theme.Small, Size.Empty, TextFormatFlags.NoPadding).Width + Theme.S(8);
+                Theme.Write(g, lane.Name, Theme.SmallBold, fore, new Rectangle(Theme.S(8), y, r.Width - Theme.S(12) - w, h), TextFormatFlags.NoPadding);
+                if (hot) Theme.Write(g, "×", Theme.Bold, fore, Cross(y), TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPadding);
+                else if (side != "") Theme.Write(g, side, Theme.Small, fore, new Rectangle(r.Right - w - Theme.S(2), y, w, h), TextFormatFlags.NoPadding);
+            }
+        }
+        void Mark(Graphics g, float x, double p, bool solid)
+        {
+            if (x < Left0 - 1 || x > Width + 1) return;
+            var s = Origin.AddSeconds(p).ToString("HH:mm:ss");
             int w = TextRenderer.MeasureText(s, Theme.SmallBold).Width + Theme.S(6);
-            float bx = Math.Max(0, Math.Min(Width - w, x - w / 2f));
-            using (var p = new Pen(solid ? Theme.Ink : Theme.Muted, solid ? Theme.S(2) : 1)) g.DrawLine(p, x, Theme.S(20), x, top + h + Theme.S(6));
+            float bx = Math.Max(Left0, Math.Min(Width - w, x - w / 2f));
             var r = new Rectangle((int)bx, 0, w, Theme.S(20));
             Theme.FillRound(g, solid ? Theme.Ink : Theme.FillHover, r, Theme.S(6));
             Theme.Write(g, s, Theme.SmallBold, solid ? Theme.OnInk : Theme.Text, r, TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPadding);

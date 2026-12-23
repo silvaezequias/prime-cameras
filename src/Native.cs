@@ -125,9 +125,15 @@ namespace PrimeCameras
         [DllImport(D)] public static extern bool CLIENT_DHPTZControlEx2(IntPtr login, int channel, uint command, int p1, int p2, int p3, bool stop, IntPtr p4);
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FrameInfo { public int Width, Height, Stamp, Type, Rate; }
+
     public static class Play
     {
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void DecodeCallback(int port, IntPtr buffer, int size, ref FrameInfo info, IntPtr user, int reserved);
+        [DllImport(D)] public static extern bool PLAY_SetDecCallBackEx(int port, DecodeCallback callback, IntPtr user);
         const string D = "dhplay.dll";
+        [DllImport(D)] public static extern bool PLAY_GetPicBMP(int port, byte[] buffer, uint size, ref uint written);
         [DllImport(D)] public static extern bool PLAY_GetFreePort(out int port);
         [DllImport(D)] public static extern bool PLAY_ReleasePort(int port);
         [DllImport(D)] public static extern bool PLAY_SetStreamOpenMode(int port, uint mode);

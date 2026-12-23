@@ -17,6 +17,10 @@ namespace PrimeCameras
         public bool Fill = true;
         public event Action ViewChanged;
         public event Action Picked, Expand;
+        public event Action<bool> Clicked;   // clique simples, sem arrastar; verdadeiro com Shift ou Ctrl
+        Point pressed;
+        bool single, marked;
+        public Action<RectangleF> Mark;     // marcando uma área para a busca: recebe a área da imagem, de 0 a 1
         readonly Panel[] edges = new Panel[4];
         readonly Label chip = new Label();
         Point start;
@@ -64,9 +68,16 @@ namespace PrimeCameras
         }
         void Hook(Control c)
         {
-            c.MouseDown += (s, e) => MouseGrab(c, e);
+            c.MouseDown += (s, e) => { pressed = Cursor.Position; single = e.Button == MouseButtons.Left && e.Clicks == 1; MouseGrab(c, e); };
             c.MouseMove += (s, e) => MouseDrag(c, e);
-            c.MouseUp += (s, e) => MouseDrop(c, e);
+            c.MouseUp += (s, e) =>
+            {
+                marked = false;
+                MouseDrop(c, e);
+                var p = Cursor.Position;
+                if (single && Mark == null && !marked && Clicked != null && Math.Abs(p.X - pressed.X) + Math.Abs(p.Y - pressed.Y) < Theme.S(6)) Clicked((ModifierKeys & (Keys.Shift | Keys.Control)) != 0);
+                single = false;
+            };
             c.MouseDoubleClick += (s, e) => { if (e.Button == MouseButtons.Left && Expand != null) Expand(); };
             c.MouseWheel += (s, e) => { if (Surface != null) ZoomAt(Surface.PointToClient(c.PointToScreen(e.Location)), e.Delta > 0 ? 1.25f : 1 / 1.25f); };
         }
@@ -117,9 +128,11 @@ namespace PrimeCameras
             if (Surface == null || e.Clicks > 1) return;
             start = Surface.PointToClient(c.PointToScreen(e.Location));
             startView = View;
+            if (Mark != null) { drag = e.Button == MouseButtons.Left ? 3 : 0; return; }
             if (e.Button == MouseButtons.Left) drag = Zoom > 1.01f && ModifierKeys != Keys.Shift ? 2 : 1;
             else if (e.Button == MouseButtons.Right) drag = 1;
         }
+        Rectangle Free(Point p) { return Rectangle.Intersect(Surface.ClientRectangle, Rectangle.FromLTRB(Math.Min(p.X, start.X), Math.Min(p.Y, start.Y), Math.Max(p.X, start.X), Math.Max(p.Y, start.Y))); }
         Rectangle Marked(Point p)
         {
             // Mantém a proporção da área, para a imagem não distorcer.
@@ -131,7 +144,7 @@ namespace PrimeCameras
         void MouseDrag(Control c, MouseEventArgs e)
         {
             if (Surface == null) return;
-            c.Cursor = Zoom > 1.01f ? Cursors.SizeAll : Cursors.Default;
+            c.Cursor = Mark != null ? Cursors.Cross : Zoom > 1.01f ? Cursors.SizeAll : Cursors.Default;
             if (drag == 0) return;
             var p = Surface.PointToClient(c.PointToScreen(e.Location));
             if (drag == 2)
@@ -139,7 +152,7 @@ namespace PrimeCameras
                 SetView(new RectangleF(startView.X - (float)(p.X - start.X) / Surface.Width * startView.Width, startView.Y - (float)(p.Y - start.Y) / Surface.Height * startView.Height, startView.Width, startView.Width));
                 return;
             }
-            var r = Marked(p);
+            var r = drag == 3 ? Free(p) : Marked(p);
             bool show = r.Width > Theme.S(12);
             r.Offset(Surface.Location);
             int t = Theme.S(2);
@@ -152,6 +165,13 @@ namespace PrimeCameras
             int d = drag;
             drag = 0;
             foreach (var x in edges) x.Visible = false;
+            if (d == 3 && Surface != null && Mark != null)
+            {
+                var q = Free(Surface.PointToClient(c.PointToScreen(e.Location)));
+                marked = true;
+                Mark(new RectangleF(View.X + (float)q.X / Surface.Width * View.Width, View.Y + (float)q.Y / Surface.Height * View.Height, (float)q.Width / Surface.Width * View.Width, (float)q.Height / Surface.Height * View.Height));
+                return;
+            }
             if (d != 1 || Surface == null) return;
             var r = Marked(Surface.PointToClient(c.PointToScreen(e.Location)));
             if (r.Width <= Theme.S(12)) return;
@@ -182,6 +202,7 @@ namespace PrimeCameras
         LiveStream current, pending;
         Panel pendingSurface;
         DateTime retryAt;
+        int fails;
 
         public string Cam { get { return Session == null ? "" : Session.Device.Id + ":" + Channel; } }
         public bool Empty { get { return Session == null; } }
@@ -196,6 +217,7 @@ namespace PrimeCameras
             Channel = channel;
             View = new RectangleF(0, 0, 1, 1);
             retryAt = DateTime.MinValue;
+            fails = 0;
             Chip = s == null ? "" : s.Device.ChannelName(channel);
             Invalidate();
             Tick();
@@ -217,6 +239,7 @@ namespace PrimeCameras
             if (Session == null) return;
             if (!Active || Session.State != Link.Online)
             {
+                fails = 0;
                 if (current != null || pending != null) Release();
                 return;
             }
@@ -225,7 +248,7 @@ namespace PrimeCameras
             {
                 if (pending.Failed || pending.Main != main && current != null || (DateTime.UtcNow - pending.LastData).TotalSeconds > 12)
                 {
-                    if (pending.Failed || current == null) retryAt = DateTime.UtcNow.AddSeconds(5);
+                    if (pending.Failed || current == null) retryAt = DateTime.UtcNow.AddSeconds(Math.Min(300, 5 << Math.Min(6, fails++)));   // cada vez mais espaçado
                     Drop(pending, pendingSurface);
                     pending = null; pendingSurface = null;
                     Invalidate();
@@ -236,6 +259,7 @@ namespace PrimeCameras
                     var old = current;
                     var oldSurface = Surface;
                     current = pending;
+                    fails = 0;
                     ShowSurface(pendingSurface);
                     pending = null; pendingSurface = null;
                     ApplyView();
@@ -347,12 +371,13 @@ namespace PrimeCameras
         public void SetFill(bool fill) { Fill = fill; foreach (var t in Tiles) { t.Fill = fill; t.Place(); } }
     }
 
-    // Área única das gravações e dos arquivos.
+    // Um quadro das gravações, ou de um arquivo.
     public class ReplayBox : VideoBox
     {
         public Playback Video;
-        public string Title = "", Hint = "";
+        string title = "", cover = "";
         bool sized;
+        public string Title { get { return title; } set { title = value; Chip = value; Invalidate(); } }
         public override Player Player { get { return Video == null ? null : Video.Player; } }
 
         public void Open(Func<IntPtr, Playback> create, string title)
@@ -362,9 +387,9 @@ namespace PrimeCameras
             View = new RectangleF(0, 0, 1, 1);
             Video = create(p.Handle);
             sized = false;
-            Title = title;
-            Chip = title;
             ShowSurface(p);
+            Title = title;
+            Cover("");
             ResetView();
         }
         public void CloseVideo()
@@ -373,9 +398,18 @@ namespace PrimeCameras
             Video = null;
             ShowSurface(null);
         }
+        // Esconde a imagem e mostra um aviso no lugar.
+        public void Cover(string why)
+        {
+            if (cover == why) return;
+            cover = why;
+            if (Surface != null) { Surface.Visible = why == ""; if (why == "") ApplyView(); }
+            Invalidate();
+        }
         public void Tick()
         {
             if (Video == null) return;
+            Video.Settle();
             bool ok = !Player.Picture.IsEmpty;
             // Cada salto reabre o vídeo, então o enquadramento é aplicado de novo.
             if (ok && !sized) { Place(); ApplyView(); }
@@ -385,7 +419,8 @@ namespace PrimeCameras
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.Clear(Color.Black);
-            if (Video == null) PaintMessage(e.Graphics, Title, Hint);
+            if (cover != "") PaintMessage(e.Graphics, Title, cover);
+            if (Selected) PaintFrame(e.Graphics);
         }
     }
 }

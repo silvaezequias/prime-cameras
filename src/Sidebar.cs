@@ -19,7 +19,8 @@ namespace PrimeCameras
         int scroll, height, hot = -1;
         Point down;
         Item grabbed;
-        public event Action<Session, int> Cam, CamOpen;
+        public bool Multi;              // nas gravações: Shift ou o "+" soma câmeras
+        public event Action<Session, int> Cam, CamOpen, Join;
         public event Action<Session> All, Fix, Toggled;
         public event Action<Session, Point> MenuFor;
 
@@ -71,7 +72,13 @@ namespace PrimeCameras
             if (it == null || i < 0 || items[i] != it) return;
             if (e.Button == MouseButtons.Right) { if (MenuFor != null) MenuFor(it.S, e.Location); return; }
             if (e.Button != MouseButtons.Left) return;
-            if (it.Ch >= 0) { if (Cam != null) Cam(it.S, it.Ch); return; }
+            if (it.Ch >= 0)
+            {
+                bool join = Multi && ((ModifierKeys & (Keys.Shift | Keys.Control)) != 0 || e.X > Width - Theme.S(44));
+                var act = join ? Join : Cam;
+                if (act != null) act(it.S, it.Ch);
+                return;
+            }
             if (it.S.State == Link.Failed) { if (Fix != null) Fix(it.S); return; }
             if (e.X > Width - AllWidth && it.S.Device.Channels.Count > 0) { if (All != null) All(it.S); return; }
             if (!Closed.Remove(it.S.Device.Id)) Closed.Add(it.S.Device.Id);
@@ -127,7 +134,8 @@ namespace PrimeCameras
             else if (hover) Theme.FillRound(g, Theme.Fill, box, Theme.S(8));
             bool on = it.S.State == Link.Online;
             if (OnScreen.Contains(id)) { g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias; using (var b = new SolidBrush(cur ? Theme.OnInk : Theme.Ink)) g.FillEllipse(b, box.X + Theme.S(11), r.Y + r.Height / 2f - Theme.S(3), Theme.S(6), Theme.S(6)); }
-            Theme.Write(g, it.S.Device.ChannelName(it.Ch), Theme.Body, cur ? Theme.OnInk : on ? Theme.Text : Theme.Muted, new Rectangle(box.X + Theme.S(24), r.Y, box.Width - Theme.S(30), r.Height), TextFormatFlags.NoPadding);
+            Theme.Write(g, it.S.Device.ChannelName(it.Ch), Theme.Body, cur ? Theme.OnInk : on ? Theme.Text : Theme.Muted, new Rectangle(box.X + Theme.S(24), r.Y, box.Width - Theme.S(Multi ? 54 : 30), r.Height), TextFormatFlags.NoPadding);
+            if (Multi && (hover || OnScreen.Contains(id))) Theme.Write(g, OnScreen.Contains(id) ? Glyph.Check : Glyph.Add, IconSmall, cur ? Theme.OnInk : Theme.Text, new Rectangle(box.Right - Theme.S(30), r.Y, Theme.S(24), r.Height), TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPadding);
         }
     }
 }
