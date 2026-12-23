@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $build, $dist | Out-Null
 if (-not (Test-Path "$build\icon.ico")) { & (Join-Path $PSScriptRoot 'make-icon.ps1') -OutDir $build }
 $exe = if ($Simula) { "$build\PrimeCamerasTeste.exe" } else { "$dist\PrimeCameras.exe" }
 $opts = @('/nologo', '/optimize+', '/target:winexe', '/platform:x64', '/codepage:65001', '/utf8output', "/out:$exe",
-    "/win32icon:$build\icon.ico", "/win32manifest:$PSScriptRoot\src\app.manifest", '/r:System.Security.dll', '/r:System.Web.Extensions.dll', '/r:System.Data.dll')
+    "/win32icon:$build\icon.ico", "/win32manifest:$PSScriptRoot\src\app.manifest", '/r:System.Security.dll', '/r:System.Web.Extensions.dll', '/r:System.Data.dll', '/r:System.IO.Compression.dll', '/r:System.Xml.Linq.dll')
 if ($Simula) { $opts += '/define:SIMULA' }
 & $csc @opts "$PSScriptRoot\src\*.cs"
 if ($LASTEXITCODE) { throw 'Falha na compilação.' }

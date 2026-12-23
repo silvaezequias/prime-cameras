@@ -2,3 +2,7 @@ build/
 dist/
 *.dav
 *.parcial
+# Planilhas de gravadores têm senhas
+*.xlsx
+*.xls
+*.csv

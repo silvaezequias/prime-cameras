@@ -7,7 +7,7 @@ Câmeras Intelbras ao vivo e gravadas, com zoom, controle de velocidade e downlo
 Pelo **NextApps**, na categoria **Suporte e TI**. Sem ele, baixe o `.exe` da [última versão](https://github.com/silvaezequias/prime-cameras/releases/latest) e clique em **Instalar**.
 
 - Não precisa de administrador. Para instalar sem janelas, use `/S`.
-- No primeiro uso, clique em **Importar do SIM Next** e digite as senhas dos gravadores.
+- No primeiro uso, clique em **Importar do SIM Next** e digite as senhas, ou em **Importar planilha** (veja abaixo).
 - Para remover: **Configurações > Aplicativos > Prime Câmeras**. Os gravadores salvos e os vídeos são mantidos.
 
 ## Precisa de
@@ -29,6 +29,20 @@ Pelo **NextApps**, na categoria **Suporte e TI**. Sem ele, baixe o `.exe` da [ú
 | Baixar em MP4 | **Baixar trecho**, ajustar as pontas, **Baixar MP4**. O andamento fica na barra lateral |
 
 Na linha do tempo, cinza é gravação normal e preto (branco no tema escuro) é movimento ou alarme.
+
+## Planilha de gravadores
+
+Um `.xlsx` com uma linha por gravador e estes títulos, em qualquer ordem. Quem já estiver no app é atualizado.
+
+| Título | Valor |
+|---|---|
+| Nome, Senha | obrigatórios |
+| Conexão | `Intelbras Cloud` ou `IP` |
+| ID (Cloud), IP | o que a conexão usar |
+| Porta, Usuário | vazio usa `37777` e `admin` |
+| Compatibilidade | `Sim` ou `Não` |
+
+A planilha guarda as senhas abertas. Depois de importar, tire-a do computador.
 
 ## Dados
 

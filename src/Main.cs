@@ -164,8 +164,10 @@ namespace PrimeCameras
             var add = new Btn("Adicionar", Glyph.Add, "Adicionar um gravador ou câmera", null);
             add.Click += (s, e) =>
             {
-                if (!SimNext.CanImport) { AddDevice(); return; }
-                Menus.New("Novo dispositivo", (Action)AddDevice, "Importar do SIM Next", (Action)ImportDevices).Show(add, new Point(0, -Theme.S(76)));
+                var menu = SimNext.CanImport
+                    ? Menus.New("Novo dispositivo", (Action)AddDevice, "Importar planilha", (Action)PickSheet, "Importar do SIM Next", (Action)ImportDevices)
+                    : Menus.New("Novo dispositivo", (Action)AddDevice, "Importar planilha", (Action)PickSheet);
+                menu.Show(add, new Point(0, -menu.GetPreferredSize(Size.Empty).Height - Theme.S(4)));
             };
             side.Controls.AddRange(new Control[] { search, cams, panel, add });
             downloads.Changed += () => { panel.Fit(); side.PerformLayout(); };
@@ -290,7 +292,8 @@ namespace PrimeCameras
             var text = new Label { Text = SimNext.CanImport ? "Encontramos o SIM Next neste computador. Traga os gravadores, os nomes e a grade de lá." : "Adicione o gravador com os mesmos dados usados no SIM Next.", ForeColor = Theme.Muted, AutoSize = true };
             var a = new Btn("Importar do SIM Next", null, null, ImportDevices) { Primary = true };
             var b = new Btn("Adicionar manualmente", null, null, AddDevice) { Primary = !SimNext.CanImport };
-            empty.Controls.AddRange(new Control[] { title, text, b });
+            var c = new Btn("Importar planilha", null, "Planilha .xlsx com os gravadores e as senhas", PickSheet);
+            empty.Controls.AddRange(new Control[] { title, text, b, c });
             if (SimNext.CanImport) empty.Controls.Add(a);
             empty.Layout += (s, e) =>
             {
@@ -299,6 +302,7 @@ namespace PrimeCameras
                 text.Location = new Point(x, y + Theme.S(42));
                 a.Location = new Point(x + Theme.S(3), y + Theme.S(84));
                 b.Location = new Point(SimNext.CanImport ? a.Right + Theme.S(8) : x + Theme.S(3), y + Theme.S(84));
+                c.Location = new Point(b.Right + Theme.S(8), y + Theme.S(84));
             };
             Controls.Add(empty);
             empty.BringToFront();
@@ -337,11 +341,48 @@ namespace PrimeCameras
             try { data = SimNext.Read(); }
             catch (Exception e) { Log.Write("importar", e.ToString()); Toast("Não foi possível ler os dados do SIM Next.", 6, null); return; }
             // Quem já está aqui não entra de novo.
-            data.Devices.RemoveAll(d => config.Devices.Any(x => x.Serial != "" ? x.Serial == d.Serial : x.Host == d.Host && x.Port == d.Port));
+            data.Devices.RemoveAll(d => config.Devices.Any(x => Same(x, d)));
             if (data.Devices.Count == 0) { Toast("Todos os dispositivos do SIM Next já estão aqui.", 5, null); return; }
-            bool first = config.Devices.Count == 0;
             List<Device> chosen;
             using (var f = new ImportDialog(data)) { if (f.ShowDialog(this) != DialogResult.OK) return; chosen = f.Chosen; }
+            AddDevices(chosen, data);
+        }
+        static bool Same(Device a, Device b) { return a.Serial != "" && b.Serial != "" ? a.Serial == b.Serial : a.Host != "" && a.Host == b.Host && a.Port == b.Port; }
+        void PickSheet()
+        {
+            using (var d = new OpenFileDialog { Title = "Importar planilha", Filter = "Planilha do Excel (*.xlsx)|*.xlsx" }) if (d.ShowDialog(this) == DialogResult.OK) ImportSheet(d.FileName);
+        }
+        public void ImportSheet(string file)
+        {
+            List<Device> rows;
+            var problems = new List<string>();
+            try { rows = Spreadsheet.ReadDevices(file, problems); }
+            catch (Exception e) { Log.Write("planilha", e.ToString()); Toast(e is InvalidDataException && e.TargetSite.DeclaringType.Namespace == "PrimeCameras" ? e.Message : "Não foi possível ler a planilha. Use um arquivo do Excel (.xlsx) sem senha de abertura.", 8, null); return; }
+
+            // O SIM Next completa com os nomes das câmeras e a grade, quando está neste computador.
+            SimNext.Import data = null;
+            if (SimNext.CanImport) try { data = SimNext.Read(); } catch (Exception e) { Log.Write("importar", e.Message); }
+
+            var added = new List<Device>();
+            var updated = new List<Session>();
+            foreach (var row in rows)
+            {
+                var session = sessions.FirstOrDefault(s => Same(s.Device, row));
+                var target = session != null ? session.Device : data == null ? null : data.Devices.FirstOrDefault(x => Same(x, row));
+                if (target == null) { if (!added.Any(x => Same(x, row))) added.Add(row); continue; }
+                target.Name = row.Name; target.Host = row.Host; target.Port = row.Port; target.Serial = row.Serial;
+                target.Cloud = row.Cloud; target.Compat = row.Compat; target.User = row.User; target.Secret = row.Secret;
+                if (session == null) { if (!added.Contains(target)) added.Add(target); }
+                else if (!updated.Contains(session)) updated.Add(session);
+            }
+            AddDevices(added, data);
+            foreach (var s in updated) s.Connect();
+            int total = added.Count + updated.Count;
+            Toast((total == 1 ? "1 gravador importado" : total + " gravadores importados") + " da planilha." + (problems.Count > 0 ? " Ficaram de fora: " + string.Join("; ", problems) + "." : ""), problems.Count > 0 ? 12 : 5, null);
+        }
+        void AddDevices(List<Device> chosen, SimNext.Import data)
+        {
+            bool first = config.Devices.Count == 0 && data != null;
             config.Devices.AddRange(chosen);
             var added = chosen.Select(AddSession).ToList();
             if (first)
